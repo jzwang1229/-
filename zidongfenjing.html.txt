@@ -1,0 +1,370 @@
+import json
+import copy
+from typing import List, Dict, Any, Optional, Tuple
+from dataclasses import dataclass, field
+from enum import Enum
+
+# ------------------------------
+# 1. 模拟AI分析模块（实际可替换为OpenAI/Claude API）
+# ------------------------------
+def mock_llm_analyze_story(story_text: str) -> Dict[str, Any]:
+    """模拟从剧情中提取资产：人物、场景、道具（含数量）"""
+    # 这里模拟一个固定输出，实际应调用LLM
+    if "咖啡厅" in story_text:
+        return {
+            "characters": [{"id": "man", "name": "男人", "initial_pose": "坐姿", "features": "正装"}],
+            "scenes": [{"id": "cafe", "name": "咖啡厅", "description": "靠窗桌，格纹桌布"}],
+            "props": [
+                {"id": "coffee_cup", "name": "咖啡杯", "count": 1, "location": "桌上"},
+                {"id": "cake", "name": "蛋糕", "count": 1, "location": "桌上"},
+                {"id": "phone", "name": "手机", "count": 1, "location": "桌上"}
+            ]
+        }
+    else:
+        # 通用示例
+        return {
+            "characters": [{"id": "detective", "name": "侦探", "initial_pose": "坐书桌前", "features": "风衣、烟斗"}],
+            "scenes": [{"id": "study", "name": "书房", "description": "木质书桌、台灯、书架"}],
+            "props": [
+                {"id": "coffee_cup", "name": "咖啡杯", "count": 1, "location": "桌上"},
+                {"id": "pen", "name": "钢笔", "count": 1, "location": "桌上"}
+            ]
+        }
+
+def mock_generate_character_views(character_id: str) -> Dict[str, str]:
+    """为每个角色生成三视图提示词"""
+    return {
+        "正面": f"{character_id}正面全身像，白色背景，角色设计一致性",
+        "左侧面": f"{character_id}左侧90度全身像，白色背景",
+        "右侧面": f"{character_id}右侧90度全身像，白色背景"
+    }
+
+def mock_generate_line_art(shot_prompt: str) -> str:
+    """模拟生成黑白线稿（返回模拟路径）"""
+    return f"lineart_{hash(shot_prompt)}.png"
+
+# ------------------------------
+# 2. 数据模型
+# ------------------------------
+@dataclass
+class Prop:
+    id: str
+    name: str
+    count: int
+    location: str
+    state: str = "正常"
+
+@dataclass
+class Character:
+    id: str
+    name: str
+    pose: str          # 当前分镜中的姿态描述
+    view: str          # 三视图中的哪个视角（正面/左侧面/右侧面）
+    closeup: Optional[Dict] = None  # 特写描述及时间偏移
+    movement: Optional[Dict] = None # 移动起点终点等
+
+@dataclass
+class Shot:
+    id: int
+    time_range: Tuple[float, float]   # 起始秒，结束秒
+    story_beat: str
+    timeline: List[Dict]              # 子动作列表 [{"offset": float, "action": str}]
+    characters: List[Character]
+    props: List[Prop]
+    scene_id: str
+    scene_description: str
+    camera_movement: str
+    line_art_path: str
+    sound_events: List[Dict]          # [{"time": float, "description": str}]
+    has_movement: bool = False
+    consistency_flags: Dict = field(default_factory=dict)
+
+@dataclass
+class Project:
+    story: str
+    assets: Dict[str, Any]            # 原始资产清单
+    global_characters: Dict[str, Dict] # 角色id -> 三视图等
+    global_props: Dict[str, Prop]     # 道具id -> 最新数量/状态
+    scenes: Dict[str, str]            # 场景id -> 描述
+    shots: List[Shot] = field(default_factory=list)
+
+# ------------------------------
+# 3. 剧情时间轴切分 & 分镜生成核心
+# ------------------------------
+def parse_story_into_actions(story_text: str) -> List[Dict]:
+    """
+    模拟将剧情文本解析为带时间戳的动作序列。
+    实际应使用LLM，这里手工构造示例。
+    """
+    # 模拟两个动作序列，总时长约20秒
+    if "咖啡厅" in story_text:
+        return [
+            {"offset": 0.0, "action": "男人端起咖啡杯"},
+            {"offset": 2.5, "action": "喝一口咖啡"},
+            {"offset": 4.0, "action": "放下咖啡杯"},
+            {"offset": 6.0, "action": "拿起手机看了一眼"},
+            {"offset": 9.0, "action": "放下手机"},
+            {"offset": 12.0, "action": "转头看向窗外"},
+            {"offset": 15.0, "action": "再次端起咖啡杯"},   # 超过15秒，会进入第二分镜
+            {"offset": 18.0, "action": "喝完最后一口"}
+        ]
+    else:
+        return [
+            {"offset": 0.0, "action": "侦探坐在书桌前抽烟"},
+            {"offset": 3.0, "action": "放下烟斗"},
+            {"offset": 5.0, "action": "端起咖啡杯喝了一口"},
+            {"offset": 8.0, "action": "站起，走向窗边"},
+            {"offset": 12.0, "action": "停在窗前，望着外面"}
+        ]
+
+def split_into_shots(actions: List[Dict], shot_duration: float = 15.0) -> List[List[Dict]]:
+    """将动作序列按15秒切分成多个分镜的动作列表"""
+    shots_actions = []
+    current_shot = []
+    current_shot_end = shot_duration
+
+    for act in actions:
+        if act["offset"] < current_shot_end:
+            current_shot.append(act)
+        else:
+            # 当前分镜结束，保存
+            if current_shot:
+                shots_actions.append(current_shot)
+            # 新分镜从当前动作开始，并调整offset到新分镜起始时间
+            new_offset = act["offset"] - current_shot_end
+            act_copied = copy.deepcopy(act)
+            act_copied["offset"] = new_offset
+            current_shot = [act_copied]
+            current_shot_end += shot_duration
+
+    if current_shot:
+        shots_actions.append(current_shot)
+    return shots_actions
+
+def build_shot_from_actions(shot_id: int, start_time: float, actions: List[Dict],
+                            global_state: Project) -> Shot:
+    """
+    根据一个分镜内的动作列表，生成完整的Shot对象。
+    包含：人物姿态、道具状态、站位变化检测、运镜、音效等。
+    """
+    # 合并story_beat描述
+    story_beat = "；".join([act["action"] for act in actions])
+    timeline = [{"offset": act["offset"], "action": act["action"]} for act in actions]
+
+    # 模拟人物（从全局状态中拿到第一个角色）
+    char_id = list(global_state.global_characters.keys())[0]
+    # 检查是否有移动动作
+    has_movement = any("走" in act["action"] or "站起" in act["action"] or "移动" in act["action"] for act in actions)
+    movement_info = None
+    if has_movement:
+        movement_info = {
+            "from": "初始位置",
+            "to": "新位置（根据动作推断）",
+            "trajectory": "直线",
+            "duration_seconds": sum(1 for act in actions if "走" in act["action"])
+        }
+
+    # 构建角色
+    char = Character(
+        id=char_id,
+        name=global_state.global_characters[char_id]["name"],
+        pose=actions[0]["action"] if actions else "静止",
+        view="正面",  # 可动态根据剧情选择
+        closeup=None,
+        movement=movement_info
+    )
+
+    # 道具（从全局道具复制当前数量）
+    props_list = [Prop(id=p.id, name=p.name, count=p.count, location=p.location, state=p.state)
+                  for p in global_state.global_props.values()]
+
+    # 音效事件：简单模拟（每2秒一个随机描述）
+    sound_events = []
+    for act in actions:
+        if "喝" in act["action"]:
+            sound_events.append({"time": act["offset"], "description": "吞咽声"})
+        if "放" in act["action"]:
+            sound_events.append({"time": act["offset"], "description": "物品放置声"})
+        if "看" in act["action"]:
+            sound_events.append({"time": act["offset"], "description": "手机提示音"})
+
+    # 运镜：如果有移动则跟拍，否则静止
+    camera = "跟拍" if has_movement else "静止中景"
+
+    # 生成线稿提示词（模拟）
+    line_art_prompt = f"{global_state.scenes[char.scene_id]}，{char.pose}，道具：{', '.join([p.name for p in props_list])}，运镜：{camera}"
+    line_art_path = mock_generate_line_art(line_art_prompt)
+
+    # 一致性标记
+    consistency_flags = {
+        "scene_changed": False,
+        "position_changed": has_movement,
+        "prop_counts_match_global": True
+    }
+
+    shot = Shot(
+        id=shot_id,
+        time_range=(start_time, start_time + 15.0),
+        story_beat=story_beat,
+        timeline=timeline,
+        characters=[char],
+        props=props_list,
+        scene_id=char.scene_id,
+        scene_description=global_state.scenes[char.scene_id],
+        camera_movement=camera,
+        line_art_path=line_art_path,
+        sound_events=sound_events,
+        has_movement=has_movement,
+        consistency_flags=consistency_flags
+    )
+    return shot
+
+def generate_shots(project: Project) -> List[Shot]:
+    """主入口：从剧情生成分镜序列"""
+    actions = parse_story_into_actions(project.story)
+    shot_actions_list = split_into_shots(actions, shot_duration=15.0)
+
+    shots = []
+    current_start = 0.0
+    for idx, act_list in enumerate(shot_actions_list, 1):
+        shot = build_shot_from_actions(idx, current_start, act_list, project)
+        shots.append(shot)
+        current_start += 15.0
+    return shots
+
+# ------------------------------
+# 4. 替换资产连锁更新逻辑
+# ------------------------------
+def replace_prop(project: Project, prop_id: str, new_count: int, new_image_path: Optional[str] = None):
+    """
+    替换某个道具的数量或图片，找出所有受影响的分镜并标记需要重绘。
+    返回需要重新生成线稿的分镜ID列表。
+    """
+    if prop_id not in project.global_props:
+        raise ValueError(f"道具 {prop_id} 不存在")
+
+    # 更新全局道具信息
+    old_prop = project.global_props[prop_id]
+    old_count = old_prop.count
+    old_prop.count = new_count
+    if new_image_path:
+        old_prop.state = f"图片已更新: {new_image_path}"
+
+    affected_shots = []
+    for shot in project.shots:
+        for prop in shot.props:
+            if prop.id == prop_id:
+                # 道具在分镜中出现，需要重新生成线稿
+                prop.count = new_count  # 同步数量
+                affected_shots.append(shot.id)
+                # 标记一致性标志
+                shot.consistency_flags["prop_counts_match_global"] = (prop.count == new_count)
+                break
+
+    # 提示用户（模拟）
+    print(f"⚠️ 道具 '{prop_id}' 数量从 {old_count} 变为 {new_count}。影响分镜: {affected_shots}")
+    print("是否立即重新生成这些分镜的线稿？[y/n]")
+    # 模拟用户选择'y'，实际可输入
+    choice = 'y'  # 模拟自动选择是
+    if choice.lower() == 'y':
+        for shot in project.shots:
+            if shot.id in affected_shots:
+                # 重新生成线稿
+                line_prompt = f"{shot.scene_description}，{shot.characters[0].pose}，道具：{', '.join([p.name for p in shot.props])}"
+                shot.line_art_path = mock_generate_line_art(line_prompt)
+                print(f"  分镜 {shot.id} 线稿已重新生成: {shot.line_art_path}")
+    else:
+        print("稍后可以手动触发批量重生成。")
+    return affected_shots
+
+def replace_character_position(project: Project, char_id: str, new_position: Tuple[float, float]):
+    """修改角色站位，并更新后续分镜的移动标记"""
+    print(f"用户将角色 {char_id} 站位修改为 {new_position}")
+    for shot in project.shots:
+        for char in shot.characters:
+            if char.id == char_id:
+                if not shot.has_movement:
+                    # 无移动剧情但站位变了，需要一致性警告
+                    print(f"⚠️ 分镜 {shot.id} 中角色站位与之前不一致（剧情未描述移动），建议手动修正。")
+                # 更新pose中的位置描述（简单模拟）
+                char.pose = f"站位在 {new_position}"
+                # 重新生成线稿
+                line_prompt = f"{shot.scene_description}，{char.pose}，道具：..."
+                shot.line_art_path = mock_generate_line_art(line_prompt)
+                print(f"  分镜 {shot.id} 线稿已更新站位。")
+
+# ------------------------------
+# 5. 输出故事板
+# ------------------------------
+def output_storyboard(project: Project):
+    """以可读格式打印所有分镜信息"""
+    print("\n" + "="*60)
+    print(f"故事板项目：{project.story[:50]}...")
+    print(f"全局资产：角色 {list(project.global_characters.keys())}，道具 {list(project.global_props.keys())}")
+    for shot in project.shots:
+        print(f"\n--- 分镜 {shot.id} | 时间 {shot.time_range[0]:.1f}s - {shot.time_range[1]:.1f}s ---")
+        print(f"剧情片段：{shot.story_beat}")
+        print(f"人物：{shot.characters[0].name}，姿态：{shot.characters[0].pose}")
+        if shot.has_movement and shot.characters[0].movement:
+            mov = shot.characters[0].movement
+            print(f"移动：{mov['from']} → {mov['to']} (轨迹：{mov['trajectory']})")
+        print(f"道具：{[f'{p.name}x{p.count}' for p in shot.props]}")
+        print(f"场景：{shot.scene_description}")
+        print(f"运镜：{shot.camera_movement}")
+        print(f"线稿：{shot.line_art_path}")
+        print(f"音效：{[f'{e['time']}s: {e['description']}' for e in shot.sound_events]}")
+        print(f"一致性标记：{shot.consistency_flags}")
+    print("="*60)
+
+# ------------------------------
+# 6. 主流程演示
+# ------------------------------
+def main():
+    # 用户输入剧情
+    story_text = "一个男人在咖啡厅里喝咖啡，桌上有一块蛋糕。他拿出手机看了一眼，又放下。窗外下着雨。"
+
+    # 1. 资产分析（模拟LLM）
+    assets = mock_llm_analyze_story(story_text)
+    print("=== 1. 资产分析结果 ===")
+    print(json.dumps(assets, indent=2, ensure_ascii=False))
+
+    # 2. 构建项目状态
+    global_chars = {}
+    for ch in assets["characters"]:
+        global_chars[ch["id"]] = {
+            "name": ch["name"],
+            "views": mock_generate_character_views(ch["id"]),
+            "features": ch.get("features", "")
+        }
+    global_props = {}
+    for p in assets["props"]:
+        global_props[p["id"]] = Prop(id=p["id"], name=p["name"], count=p["count"], location=p["location"])
+    scenes = {s["id"]: s["description"] for s in assets["scenes"]}
+
+    project = Project(
+        story=story_text,
+        assets=assets,
+        global_characters=global_chars,
+        global_props=global_props,
+        scenes=scenes
+    )
+
+    # 3. 生成初始分镜
+    print("\n=== 2. 生成分镜 ===")
+    project.shots = generate_shots(project)
+    output_storyboard(project)
+
+    # 4. 模拟用户替换资产
+    print("\n=== 3. 模拟替换道具（咖啡杯数量改为2） ===")
+    replace_prop(project, "coffee_cup", new_count=2)
+
+    # 5. 模拟用户修改站位
+    print("\n=== 4. 模拟修改角色站位 ===")
+    replace_character_position(project, "man", (0.8, 0.5))
+
+    # 6. 输出更新后的故事板
+    print("\n=== 5. 最终故事板（部分分镜线稿已更新） ===")
+    output_storyboard(project)
+
+if __name__ == "__main__":
+    main()
